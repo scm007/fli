@@ -152,17 +152,42 @@ def test_a_page_still_navigating_is_read_again():
 
     page.content = flaky
     page.wait_for_load_state = lambda *a, **k: None
-    payloads = _browser._one_load(FakeContext(page), "https://example/search", BrowserOptions())
+    options = BrowserOptions(inline_grace_s=0.3)
+    payloads = _browser._one_load(FakeContext(page), "https://example/search", options)
     assert len(calls) == 2 and has_rows(payloads[0])
 
 
-def test_a_page_that_inlines_rows_is_read_without_waiting():
+def test_a_page_with_rows_that_asks_nothing_more_is_read_after_a_short_grace():
     page = FakePage(INLINE_PAGE)
     payloads = _browser._one_load(
-        FakeContext(page), "https://example/search", BrowserOptions(timeout_s=5)
+        FakeContext(page), "https://example/search", BrowserOptions(inline_grace_s=0.3)
     )
     assert len(payloads) == 1 and has_rows(payloads[0])
-    assert page.waited_ms == 0
+    assert page.waited_ms > 0  # it gave the page its grace to ask for more
+
+
+def test_the_pages_own_fuller_answer_follows_its_rows():
+    """SEA->LHR business, 2026-12-21: 29-40 rows inline, 95 in the page's own answer."""
+    page = FakePage(INLINE_PAGE, ANSWER, answer_after_ms=500)
+    payloads = _browser._one_load(FakeContext(page), "https://example/search", BrowserOptions())
+    assert has_rows(payloads[0]) and payloads[1:] == list(iter_wrb_chunks(ANSWER))
+
+
+def test_rows_whose_own_answer_is_refused_every_time_are_the_answer():
+    made = []
+
+    class Browser:
+        def new_context(self, **_):
+            page = FakePage(INLINE_PAGE, REFUSED)
+            made.append(page)
+            ctx = FakeContext(page)
+            ctx.close = lambda: None
+            return ctx
+
+    payloads = _browser._attempts(
+        Browser(), "https://example/search", BrowserOptions(attempts=2), None
+    )
+    assert len(made) == 2 and len(payloads) == 1 and has_rows(payloads[0])
 
 
 def test_an_empty_page_is_read_from_its_own_results_answer():

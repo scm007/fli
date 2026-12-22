@@ -7,11 +7,12 @@ Windhoek, measured 2026-12-21 — the page arrives with no rows and fills them a
 own ``GetShoppingResults`` request. The HTTP transport reads only the page, so it answered "no
 flights" for routes Google lists dozens of (upstream issue #260).
 
-What it does. A real browser loads the same search URL. If the page inlines rows, they are read from
-the page's own ``ds:1`` (the same blob the HTTP transport reads). Otherwise the page's own
-``GetShoppingResults`` answer is caught as it arrives and every chunk of it is returned; the frames
-of that answer are progressive re-sends of one board, so a later frame's row replaces an earlier
-one's (``merge_frames``). Decoding is the HTTP transport's, unchanged.
+What it does. A real browser loads the same search URL. The rows the page inlines (its own ``ds:1``,
+the blob the HTTP transport reads) come first, then every chunk of the page's own
+``GetShoppingResults`` answer, caught as it arrives: that answer is the fuller list (95 itineraries
+against 29-40 inline for SEA->LHR business, 2026-12-21). Its frames are progressive re-sends of one
+board, so a later frame's row replaces an earlier one's (``merge_frames``). Decoding is the HTTP
+transport's, unchanged.
 
 Where the browser comes from. Either an already-running Chrome reached over CDP (``cdp_endpoint``;
 what a server with its own browser containers uses — the browser's lifecycle and how many searches
@@ -77,6 +78,8 @@ class BrowserOptions:
             results, so a launched headless browser presents its user agent without "Headless".
         timeout_s: How long to wait for the page's own results answer, per attempt.
         stream_timeout_s: How long that answer may take to arrive whole (it streams), per attempt.
+        inline_grace_s: When the page carried rows, how long to wait for it to ask for its fuller
+            answer before taking the rows as the whole answer.
         attempts: Fresh tabs to try before raising (a refusal or no answer).
         tabs: How many searches this process runs in the browser at once (a date sweep's or a
             round trip's parallel pages share it).
@@ -88,6 +91,7 @@ class BrowserOptions:
     headless: bool = True
     timeout_s: float = 45.0
     stream_timeout_s: float = 180.0
+    inline_grace_s: float = 15.0
     attempts: int = 3
     tabs: int = 2
 
@@ -214,12 +218,29 @@ def _plain_agent(browser: Any) -> str | None:
         return None
 
 
+class _Incomplete(Exception):
+    """A load whose page carried rows but whose own fuller answer failed: the rows, and why."""
+
+    def __init__(self, inline: Any, cause: Exception):
+        super().__init__(str(cause))
+        self.inline, self.cause = inline, cause
+
+
 def _attempts(browser: Any, url: str, options: BrowserOptions, agent: str | None) -> list[Any]:
     last: Exception | None = None
+    partial: list[Any] | None = None
     for attempt in range(1, max(1, options.attempts) + 1):
         context = browser.new_context(user_agent=agent) if agent else browser.new_context()
         try:
             return _one_load(context, url, options)
+        except _Incomplete as exc:
+            partial, last = [exc.inline], exc.cause
+            logger.info(
+                "Browser attempt %d/%d: the page's rows only, its own answer failed: %s",
+                attempt,
+                options.attempts,
+                exc.cause,
+            )
         except (SearchRejectedError, BrowserNoAnswerError) as exc:
             last = exc
             logger.info(
@@ -233,11 +254,25 @@ def _attempts(browser: Any, url: str, options: BrowserOptions, agent: str | None
                 context.close()
             except Exception:  # noqa: BLE001
                 pass
+    if partial is not None:
+        # Every attempt's own answer failed but the page carried rows: those rows, said in the log.
+        logger.warning(
+            "Google's page rows only (its own fuller answer failed every attempt): %s", last
+        )
+        return partial
     assert last is not None
     raise last
 
 
 def _one_load(context: Any, url: str, options: BrowserOptions) -> list[Any]:
+    """Load the page once: its inline rows (if any), then every frame of its own answer.
+
+    Google's page inlines a short list for a search it has worked out (or none) and asks its own
+    ``GetShoppingResults`` for the full board: measured 2026-12-21, SEA->LHR business 29-40 rows
+    inline against 95 in the page's own answer, Windhoek's return 9 inline against ~250. So the
+    answer is always waited for; the inline rows go first and the answer's frames after them
+    (``merge_frames``: a later frame's itinerary replaces an earlier one).
+    """
     page = context.new_page()
     answers: list[Any] = []
     ended: list[Any] = []  # the results request finished (its whole stream) or failed
@@ -251,13 +286,27 @@ def _one_load(context: Any, url: str, options: BrowserOptions) -> list[Any]:
     page.goto(url, wait_until="domcontentloaded", timeout=60_000)
 
     inline = extract_payload(_content(page))
-    if has_rows(inline):
-        return [inline]
+    inlined = has_rows(inline)
+    try:
+        frames = _own_answer(page, answers, ended, options, inlined)
+    except (SearchRejectedError, BrowserNoAnswerError) as exc:
+        if inlined:
+            raise _Incomplete(inline, exc) from exc
+        raise
+    return ([inline] if inlined else []) + frames
 
-    deadline = time.monotonic() + options.timeout_s
+
+def _own_answer(
+    page: Any, answers: list, ended: list, options: BrowserOptions, inlined: bool
+) -> list:
+    """Wait for the page's own results answer; its frames ([] if a page with rows asks none)."""
+    wait = options.inline_grace_s if inlined else options.timeout_s
+    deadline = time.monotonic() + wait
     while not answers and time.monotonic() < deadline:
         page.wait_for_timeout(250)
     if not answers:
+        if inlined:  # the page's rows were all it needed: it asked Google for nothing more
+            return []
         raise BrowserNoAnswerError(
             f"Google's page carried no flights and asked for none in {options.timeout_s:.0f} s. "
             "This is not an empty result; try again."
