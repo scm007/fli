@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from fli.core import extract_currency_from_price_token
 from fli.models import DateSearchFilters, FlightResult, PassengerInfo
 from fli.models.google_flights.base import TripType, earliest_searchable_date
-from fli.search._browser import BrowserOptions, fetch_payloads, merge_frames
+from fli.search._browser import BrowserOptions, merge_frames, page_or_browser
 from fli.search._concurrency import parallel_map
 from fli.search._decoders import parse_flight_row
 from fli.search._tfs import (
@@ -668,7 +668,7 @@ class SearchDates:
         url = page_url(build_tfs(filters, travel_dates=travel_dates), currency, language, country)
         try:
             if self.browser is not None:
-                frames = fetch_payloads(url, self.browser)
+                frames = page_or_browser(lambda: fetch_payload(self.client, url), url, self.browser)
                 payload = frames[-1] if frames else None
                 raw_by_frame = [_flights_in(frame) for frame in frames]
             else:

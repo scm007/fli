@@ -25,11 +25,10 @@ from fli.models import (
     TripType,
 )
 from fli.search import SearchDates, SearchFlights, _browser
-from fli.search import flights as flights_module
 from fli.search._browser import BrowserOptions, has_rows, merge_frames
-from fli.search._tfs import FULL_LIST_TFU, page_url
+from fli.search._tfs import FULL_LIST_TFU, extract_payload, page_url
 from fli.search._wire import iter_wrb_chunks
-from fli.search.exceptions import BrowserNoAnswerError, SearchRejectedError
+from fli.search.exceptions import BrowserNoAnswerError, SearchParseError, SearchRejectedError
 
 FIXTURES = Path(__file__).parent / "fixtures"
 ANSWER = (FIXTURES / "browser_results_boi_wdh_business.bin").read_bytes()
@@ -256,11 +255,10 @@ def test_search_reads_the_flights_the_browser_caught(monkeypatch):
         asked.append((url, options))
         return list(iter_wrb_chunks(ANSWER))
 
-    monkeypatch.setattr(flights_module, "fetch_payloads", fake_fetch)
-    options = BrowserOptions(cdp_endpoint="http://chrome:9222")
-    search = (
-        SearchFlights()
-    )  # tests/cli/conftest.py leaves SearchFlights.__new__ patched: no constructor kwargs
+    monkeypatch.setattr(_browser, "fetch_payloads", fake_fetch)
+    options = BrowserOptions(cdp_endpoint="http://chrome:9222", mode="always")
+    # tests/cli/conftest.py leaves SearchFlights.__new__ patched: no constructor kwargs
+    search = SearchFlights()
     search.browser = options
     flights = search.search(_filters())
     assert asked and asked[0][1] is options and f"tfu={FULL_LIST_TFU}" in asked[0][0]
@@ -276,9 +274,9 @@ def test_a_browser_refusal_reaches_the_caller_as_retryable(monkeypatch):
     def refused(url, options):
         raise SearchRejectedError(13, retryable=True)
 
-    monkeypatch.setattr(flights_module, "fetch_payloads", refused)
+    monkeypatch.setattr(_browser, "fetch_payloads", refused)
     search = SearchFlights()
-    search.browser = BrowserOptions(cdp_endpoint="http://chrome:9222")
+    search.browser = BrowserOptions(cdp_endpoint="http://chrome:9222", mode="always")
     with pytest.raises(SearchRejectedError) as caught:
         search.search(_filters())
     assert classify_error(caught.value).retryable
@@ -347,3 +345,69 @@ def test_an_answer_still_streaming_past_its_bound_is_a_retryable_no_answer():
     with pytest.raises(BrowserNoAnswerError) as caught:
         _browser._one_load(FakeContext(page), "https://example/search", options)
     assert "still arriving" in str(caught.value) and classify_error(caught.value).retryable
+
+
+# ---- fallback: the page first, the browser only where the page carries no flight ----------------
+
+
+def _page_with_rows():
+    return extract_payload(INLINE_PAGE)
+
+
+@pytest.mark.parametrize(
+    "page,browser_used",
+    [
+        ("rows", False),  # a search Google has worked out: the one-second page read is the answer
+        ("empty", True),  # a page without rows: the browser tells "not worked out" from "none"
+        ("failed", True),  # a refused page read (throttled, the bot check): the browser reads it
+    ],
+)
+def test_fallback_reads_the_page_first_and_the_browser_only_where_needed(
+    monkeypatch, page, browser_used
+):
+    asked = []
+    monkeypatch.setattr(
+        _browser, "fetch_payloads", lambda url, options: asked.append(url) or ["from the browser"]
+    )
+
+    def read_page():
+        if page == "failed":
+            raise SearchParseError("Search page carried no ds:1 payload")
+        return _page_with_rows() if page == "rows" else [None, None, None, None]
+
+    got = _browser.page_or_browser(read_page, "https://example/search", BrowserOptions())
+    assert bool(asked) is browser_used
+    assert got == (["from the browser"] if browser_used else [_page_with_rows()])
+
+
+def test_always_reads_every_search_in_the_browser(monkeypatch):
+    monkeypatch.setattr(_browser, "fetch_payloads", lambda url, options: ["from the browser"])
+
+    def read_page():
+        raise AssertionError("no page read in mode always")
+
+    options = BrowserOptions(mode="always")
+    assert _browser.page_or_browser(read_page, "https://x", options) == ["from the browser"]
+
+
+def test_a_browser_address_given_as_a_callable_is_asked_only_when_the_browser_is_needed(
+    monkeypatch,
+):
+    started = []
+
+    def start():
+        started.append(1)
+        return "http://chrome:9222"
+
+    monkeypatch.setattr(_browser, "fetch_payloads", lambda url, options: ["browser"])
+    options = BrowserOptions(cdp_endpoint=start)
+    _browser.page_or_browser(_page_with_rows, "https://x", options)
+    assert started == []  # the page read answered: no browser started
+
+
+def test_a_mode_that_isnt_one_is_refused(monkeypatch):
+    with pytest.raises(ValueError):
+        BrowserOptions(mode="sometimes")
+    monkeypatch.setenv(_browser.ENV_CDP_ENDPOINT, "http://chrome:9222")
+    monkeypatch.setenv(_browser.ENV_MODE, "always")
+    assert BrowserOptions.from_env().mode == "always"

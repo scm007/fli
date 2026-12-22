@@ -24,7 +24,7 @@ from fli.models import (
     SeatType,
 )
 from fli.models.google_flights.base import SortBy, TripType
-from fli.search._browser import BrowserOptions, fetch_payloads, merge_frames
+from fli.search._browser import BrowserOptions, merge_frames, page_or_browser
 from fli.search._concurrency import parallel_map
 from fli.search._decoders import (
     _try_parse_booking_row,  # noqa: F401 — back-compat re-export for tests
@@ -623,7 +623,7 @@ class SearchFlights:
     def _payloads(self, url: str) -> list[Any]:
         """Return the search page's payloads: one ``ds:1`` over HTTP, or what the browser read."""
         if self.browser is not None:
-            return fetch_payloads(url, self.browser)
+            return page_or_browser(lambda: fetch_payload(self.client, url), url, self.browser)
         inner = fetch_payload(self.client, url)
         if inner is None:
             raise SearchParseError(

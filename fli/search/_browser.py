@@ -7,6 +7,11 @@ Windhoek, measured 2026-12-21 — the page arrives with no rows and fills them a
 own ``GetShoppingResults`` request. The HTTP transport reads only the page, so it answered "no
 flights" for routes Google lists dozens of (upstream issue #260).
 
+When. ``mode="fallback"`` (the default) reads the page over HTTP first, as the HTTP transport does,
+and opens the browser only when the page carries no flight or its read fails: a search Google has
+worked out stays a one-second page read, and only the others pay for the browser (~50 s for a route
+Google computes fresh). ``mode="always"`` reads every search in the browser, for the fullest list.
+
 What it does. A real browser loads the same search URL. The rows the page inlines (its own ``ds:1``,
 the blob the HTTP transport reads) come first, then every chunk of the page's own
 ``GetShoppingResults`` answer, caught as it arrives: that answer is the fuller list (95 itineraries
@@ -38,6 +43,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -47,6 +53,7 @@ from fli.search._wire import iter_wrb_chunks
 from fli.search.exceptions import (
     BrowserNoAnswerError,
     BrowserUnavailableError,
+    SearchClientError,
     SearchRejectedError,
     SearchUnsupportedError,
 )
@@ -57,6 +64,9 @@ logger = logging.getLogger(__name__)
 ENV_CDP_ENDPOINT = "FLI_BROWSER_CDP_ENDPOINT"
 #: ``launch``: fli starts its own headless Chromium per search (``playwright install chromium``).
 ENV_BROWSER = "FLI_BROWSER"
+#: ``fallback`` (default: the page first, the browser when it carries no flight) or ``always``.
+ENV_MODE = "FLI_BROWSER_MODE"
+MODES = ("fallback", "always")
 #: Seconds to wait for the page's own results answer.
 ENV_TIMEOUT = "FLI_BROWSER_TIMEOUT_S"
 #: How many searches one process runs in the browser at once.
@@ -72,7 +82,12 @@ class BrowserOptions:
     """Where the browser comes from and how patient to be with it.
 
     Attributes:
-        cdp_endpoint: A running Chrome's CDP address. Wins over ``launch``.
+        cdp_endpoint: A running Chrome's CDP address, or a callable that returns it when the browser
+            is first needed (a caller that starts its browser on demand). Wins over ``launch``.
+        mode: ``fallback`` (the default): read the page over HTTP first, as the HTTP transport does,
+            and open the browser only when the page carries no flight (or its read fails): a search
+            Google has worked out stays a one-second page read. ``always``: every search in the
+            browser, for the fullest list (the page's own answer lists more than its inline rows).
         launch: Start a Chromium for each search instead (headless unless ``headless`` is False).
         headless: For ``launch`` only. Google shows a browser that names itself HeadlessChrome no
             results, so a launched headless browser presents its user agent without "Headless".
@@ -86,14 +101,20 @@ class BrowserOptions:
 
     """
 
-    cdp_endpoint: str | None = None
+    cdp_endpoint: str | Callable[[], str] | None = None
     launch: bool = False
+    mode: str = "fallback"
     headless: bool = True
     timeout_s: float = 45.0
     stream_timeout_s: float = 180.0
     inline_grace_s: float = 15.0
     attempts: int = 3
     tabs: int = 2
+
+    def __post_init__(self) -> None:
+        """Refuse a mode that isn't one."""
+        if self.mode not in MODES:
+            raise ValueError(f"browser mode must be one of {MODES}, not {self.mode!r}")
 
     @classmethod
     def from_env(cls) -> BrowserOptions | None:
@@ -103,6 +124,8 @@ class BrowserOptions:
         if not endpoint and not launch:
             return None
         values: dict[str, Any] = {"cdp_endpoint": endpoint, "launch": launch and not endpoint}
+        if os.environ.get(ENV_MODE):
+            values["mode"] = os.environ[ENV_MODE].strip().lower()
         if os.environ.get(ENV_TIMEOUT):
             values["timeout_s"] = float(os.environ[ENV_TIMEOUT])
         if os.environ.get(ENV_TABS):
@@ -154,6 +177,25 @@ def fetch_payloads(url: str, options: BrowserOptions) -> list[Any]:
         return pool.submit(_load, url, options).result()
 
 
+def page_or_browser(read_page: Callable[[], Any], url: str, options: BrowserOptions) -> list[Any]:
+    """Return a search's payloads by ``options.mode``: the page read first in ``fallback``.
+
+    ``read_page`` is the HTTP transport's read of ``url`` (its ``ds:1`` or None). In ``fallback`` a
+    page that carries rows is the answer (one second); a page without rows, or a read that failed
+    (throttled, the bot check), is loaded in the browser, which tells a search Google hasn't worked
+    out yet from one with no flight. In ``always`` the browser reads every search.
+    """
+    if options.mode == "fallback":
+        try:
+            inner = read_page()
+        except SearchClientError as exc:
+            logger.info("The page read failed, the browser reads it: %s", exc)
+            inner = None
+        if has_rows(inner):
+            return [inner]
+    return fetch_payloads(url, options)
+
+
 def _load(url: str, options: BrowserOptions) -> list[Any]:
     try:
         from playwright.sync_api import sync_playwright
@@ -165,15 +207,20 @@ def _load(url: str, options: BrowserOptions) -> list[Any]:
     with sync_playwright() as pw:
         try:
             if options.cdp_endpoint:
-                browser = pw.chromium.connect_over_cdp(
-                    _ws_url(options.cdp_endpoint), timeout=30_000
-                )
+                endpoint = options.cdp_endpoint
+                if callable(endpoint):
+                    endpoint = endpoint()
+                browser = pw.chromium.connect_over_cdp(_ws_url(endpoint), timeout=30_000)
                 agent = None
             else:
                 browser = pw.chromium.launch(headless=options.headless)
                 agent = _plain_agent(browser) if options.headless else None
         except Exception as exc:  # noqa: BLE001 - any launch/attach failure is the same diagnosis
-            where = options.cdp_endpoint or "a launched Chromium"
+            where = (
+                "the caller's browser"
+                if callable(options.cdp_endpoint)
+                else options.cdp_endpoint or "a launched Chromium"
+            )
             raise BrowserUnavailableError(f"No browser at {where}: {exc}") from exc
         try:
             return _attempts(browser, url, options, agent)
