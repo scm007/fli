@@ -78,8 +78,11 @@ class FlightSearchConfig(BaseSettings):
         description="Default cabin class used when none is provided.",
     )
     default_sort_by: str = Field(
-        "CHEAPEST",
-        description="Default sorting strategy for flight results.",
+        "BEST",
+        description=(
+            "Default sorting strategy for flight results: BEST, Google's own order. A sort only "
+            "orders the flights Google returned; it never changes which come back."
+        ),
     )
     default_departure_window: str | None = Field(
         None,
@@ -156,7 +159,10 @@ class FlightSearchParams(BaseModel):
     )
     sort_by: str = Field(
         CONFIG.default_sort_by,
-        description="Sort results by: CHEAPEST, DURATION, DEPARTURE_TIME, or ARRIVAL_TIME",
+        description=(
+            "Sort results by: BEST (default, Google's own order), CHEAPEST, DURATION, "
+            "DEPARTURE_TIME or ARRIVAL_TIME. Ordering only: the flights returned are the same."
+        ),
     )
     passengers: int = Field(
         CONFIG.default_passengers,

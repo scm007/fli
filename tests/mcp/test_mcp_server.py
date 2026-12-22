@@ -267,7 +267,7 @@ class TestMCPServer:
         assert params.departure_date == future_date
         assert params.cabin_class == "ECONOMY"  # default
         assert params.max_stops == "ANY"  # default
-        assert params.sort_by == "CHEAPEST"  # default
+        assert params.sort_by == "BEST"  # default: Google's own order
 
     def test_date_search_params_validation(self):
         """Test DateSearchParams validation."""
