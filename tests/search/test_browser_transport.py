@@ -281,3 +281,26 @@ def test_the_advertised_websocket_is_reached_through_the_given_address(monkeypat
     got = _browser._ws_url("http://trip-browser-google:9222/")
     assert got == "ws://trip-browser-google:9222/devtools/browser/abc"
     assert _browser._ws_url("ws://x:1/devtools/browser/y") == "ws://x:1/devtools/browser/y"
+
+
+def test_an_answer_whose_body_is_gone_is_a_retryable_no_answer():
+    page = FakePage(EMPTY_PAGE)
+
+    def gone():
+        raise RuntimeError("Protocol error (Network.getResponseBody): No data found for resource")
+
+    class Answer:
+        url = "https://www.google.com/_/FlightsFrontendUi/data/x/GetShoppingResults?rt=c"
+        body = staticmethod(gone)
+
+    real_goto = page.goto
+
+    def goto(url, **kw):
+        real_goto(url, **kw)
+        for handler in page.listeners:
+            handler(Answer())
+
+    page.goto = goto
+    with pytest.raises(BrowserNoAnswerError) as caught:
+        _browser._one_load(FakeContext(page), "https://example/search", BrowserOptions(timeout_s=1))
+    assert "couldn't be read" in str(caught.value) and classify_error(caught.value).retryable

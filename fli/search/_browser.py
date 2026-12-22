@@ -253,7 +253,12 @@ def _one_load(context: Any, url: str, options: BrowserOptions) -> list[Any]:
             f"Google's page carried no flights and asked for none in {options.timeout_s:.0f} s. "
             "This is not an empty result; try again."
         )
-    body = answers[0].body()
+    try:
+        body = answers[0].body()
+    except Exception as exc:  # noqa: BLE001 - Playwright's "No data found for resource" has no type
+        # Measured 2026-12-21 on a headed Chrome: once in 30 searches Chrome no longer held the
+        # answer's body (its long progressive stream). Not an empty result: another tab asks again.
+        raise BrowserNoAnswerError(f"The page's results answer couldn't be read: {exc}") from exc
     try:
         return list(iter_wrb_chunks(body))
     except SearchRejectedError as exc:
