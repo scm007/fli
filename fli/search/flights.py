@@ -24,6 +24,7 @@ from fli.models import (
     SeatType,
 )
 from fli.models.google_flights.base import SortBy, TripType
+from fli.search._browser import BrowserOptions, fetch_payloads, merge_frames
 from fli.search._concurrency import parallel_map
 from fli.search._decoders import (
     _try_parse_booking_row,  # noqa: F401 — back-compat re-export for tests
@@ -170,9 +171,17 @@ class SearchFlights:
         "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
     }
 
-    def __init__(self):
-        """Initialize the search client."""
+    def __init__(self, browser: BrowserOptions | None = None):
+        """Initialize the search client.
+
+        Args:
+            browser: Load every search page in a real browser (see :mod:`fli.search._browser`).
+                Default: what the environment asks for (``FLI_BROWSER_CDP_ENDPOINT`` /
+                ``FLI_BROWSER=launch``), else the HTTP transport.
+
+        """
         self.client = get_client()
+        self.browser = browser if browser is not None else BrowserOptions.from_env()
         # Last successful search response's ``inner[0][4]`` — the shopping
         # session id used to authenticate the follow-up GetBookingResults
         # call. Captured automatically by :meth:`search` so that
@@ -348,41 +357,42 @@ class SearchFlights:
             )
 
         url = page_url(build_tfs(filters), currency, language, country)
-        inner = fetch_payload(self.client, url)
-        if inner is None:
-            raise SearchParseError(
-                "Search page carried no ds:1 payload — Google may have changed "
-                "the page shape, or served a consent/blocked page instead."
-            )
+        payloads = self._payloads(url)
 
         if capture_session:
-            self._capture_session_id(inner)
+            self._capture_session_id(payloads[0])
 
         try:
-            flights_raw = [
-                item for i in (2, 3) if isinstance(inner[i], list) for item in inner[i][0]
+            frames_raw = [
+                [item for i in (2, 3) if isinstance(inner[i], list) for item in inner[i][0]]
+                for inner in payloads
             ]
         except (IndexError, TypeError) as e:
             raise SearchParseError(
                 f"Shopping response shape changed — no flights array at inner[2]/[3]: {e}"
             ) from e
+        flights_raw = [row for frame in frames_raw for row in frame]
 
-        flights: list[FlightResult] = []
+        frames: list[list[FlightResult]] = []
         # Bounded ring of unique failure reasons — we only surface the
         # first few in the SearchParseError below, and Google's response
         # rarely tops 100 rows, but capping at construction keeps memory
         # constant regardless of how large a future response gets.
         failure_samples: list[str] = []
         any_failure = False
-        for row in flights_raw:
-            try:
-                flights.append(parse_flight_row(row))
-            except (AttributeError, KeyError, ValueError, TypeError) as e:
-                reason = f"{type(e).__name__}: {e}"
-                any_failure = True
-                if reason not in failure_samples and len(failure_samples) < 3:
-                    failure_samples.append(reason)
-                logger.debug("Skipping flight with unparseable data: %s", reason)
+        for frame_raw in frames_raw:
+            frame: list[FlightResult] = []
+            for row in frame_raw:
+                try:
+                    frame.append(parse_flight_row(row))
+                except (AttributeError, KeyError, ValueError, TypeError) as e:
+                    reason = f"{type(e).__name__}: {e}"
+                    any_failure = True
+                    if reason not in failure_samples and len(failure_samples) < 3:
+                        failure_samples.append(reason)
+                    logger.debug("Skipping flight with unparseable data: %s", reason)
+            frames.append(frame)
+        flights = merge_frames(frames)
 
         if flights_raw and any_failure and not flights:
             # Every row failed to parse — likely a wire-format change.
@@ -609,6 +619,18 @@ class SearchFlights:
             url = "https://www.google.com/travel/flights"
 
         return with_locale_params(url, currency, language, country)
+
+    def _payloads(self, url: str) -> list[Any]:
+        """Return the search page's payloads: one ``ds:1`` over HTTP, or what the browser read."""
+        if self.browser is not None:
+            return fetch_payloads(url, self.browser)
+        inner = fetch_payload(self.client, url)
+        if inner is None:
+            raise SearchParseError(
+                "Search page carried no ds:1 payload — Google may have changed "
+                "the page shape, or served a consent/blocked page instead."
+            )
+        return [inner]
 
     def _capture_session_id(self, inner: list) -> None:
         """Cache the shopping session id from ``inner[0][4]`` of a search response.

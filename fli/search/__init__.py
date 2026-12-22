@@ -1,5 +1,8 @@
+from ._browser import BrowserOptions
 from .dates import DatePrice, SearchDates
 from .exceptions import (
+    BrowserNoAnswerError,
+    BrowserUnavailableError,
     SearchCertificateError,
     SearchClientError,
     SearchConnectionError,
@@ -13,6 +16,9 @@ from .explore import SearchExplore
 from .flights import SearchFlights
 
 __all__ = [
+    "BrowserOptions",
+    "BrowserNoAnswerError",
+    "BrowserUnavailableError",
     "SearchFlights",
     "SearchDates",
     "SearchExplore",

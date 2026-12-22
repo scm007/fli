@@ -34,6 +34,22 @@ class SearchCertificateError(SearchConnectionError):
     """
 
 
+class BrowserNoAnswerError(SearchTimeoutError):
+    """The browser transport's page carried no flights and asked Google for none within its timeout.
+
+    Not an empty result: Google's page fills a search it has not worked out yet from its own
+    request, and that request never came. A timeout, so ``classify_error`` reports it as ``timeout``
+    and retryable.
+    """
+
+
+class BrowserUnavailableError(SearchConnectionError):
+    """The browser transport could not reach its browser (nothing at the CDP address, no launch).
+
+    A connection failure: retryable, since a browser container may be starting.
+    """
+
+
 class SearchHTTPError(SearchClientError):
     """Google Flights returned a non-2xx HTTP response."""
 

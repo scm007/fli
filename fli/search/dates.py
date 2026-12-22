@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from fli.core import extract_currency_from_price_token
 from fli.models import DateSearchFilters, FlightResult, PassengerInfo
 from fli.models.google_flights.base import TripType, earliest_searchable_date
+from fli.search._browser import BrowserOptions, fetch_payloads, merge_frames
 from fli.search._concurrency import parallel_map
 from fli.search._decoders import parse_flight_row
 from fli.search._tfs import (
@@ -233,9 +234,17 @@ class SearchDates:
     # Range size at which the sweep splits into independent chunk filters.
     MAX_DAYS_PER_SEARCH = 61
 
-    def __init__(self):
-        """Initialize the search client for date-based searches."""
+    def __init__(self, browser: BrowserOptions | None = None):
+        """Initialize the search client for date-based searches.
+
+        Args:
+            browser: Load every date's page in a real browser (see :mod:`fli.search._browser`).
+                Default: what the environment asks for (``FLI_BROWSER_CDP_ENDPOINT`` /
+                ``FLI_BROWSER=launch``), else the HTTP transport.
+
+        """
         self.client = get_client()
+        self.browser = browser if browser is not None else BrowserOptions.from_env()
         # Set at the start of every search() call — see the
         # sparse_passenger_mix property.
         self._sparse_passenger_mix: bool = False
@@ -658,7 +667,13 @@ class SearchDates:
 
         url = page_url(build_tfs(filters, travel_dates=travel_dates), currency, language, country)
         try:
-            payload = fetch_payload(self.client, url)
+            if self.browser is not None:
+                frames = fetch_payloads(url, self.browser)
+                payload = frames[-1] if frames else None
+                raw_by_frame = [_flights_in(frame) for frame in frames]
+            else:
+                payload = fetch_payload(self.client, url)
+                raw_by_frame = None
             if payload is None:
                 # Logged here rather than raised: one bad date is a warning,
                 # and ``_collect`` decides whether *every* date failing is fatal.
@@ -691,7 +706,9 @@ class SearchDates:
             # (0 rows decoded) apart from a page Google filled that the
             # caller's own airline/price/duration/window filter then emptied
             # — see ``_DateOutcome`` and ``_warn_if_sparse_passenger_mix``.
-            raw_flights = _flights_in(payload)
+            raw_flights = (
+                merge_frames(raw_by_frame) if raw_by_frame is not None else _flights_in(payload)
+            )
             flights = apply_client_side_filters(raw_flights, filters)
             prices = [flight.price for flight in flights if flight.price]
         except Exception as exc:  # noqa: BLE001 — one bad date must not sink the sweep

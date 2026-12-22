@@ -48,6 +48,12 @@ logger = logging.getLogger(__name__)
 
 PAGE_URL = "https://www.google.com/travel/flights"
 
+# ``tfu`` asks Google's page for its complete result set instead of the ~10 "top" itineraries.
+# Without it ``show_all_results`` is silently ignored. Taken from fast-flights
+# (AWeirdDev/flights#115, 2026-09-21); measured 2026-12-21: SEA->LHR 2027-05-27 economy, 9 rows
+# without it, 83-88 with it.
+FULL_LIST_TFU = "EgQIABABIgA"
+
 # Roughly one page in sixty comes back HTTP 200 with no usable ``ds:1``
 # payload, and the identical request usually succeeds seconds later. A round
 # trip fetches six pages and a date sweep one per date, so at that rate an
@@ -178,7 +184,12 @@ def page_url(
     country: str | None = None,
 ) -> str:
     """Build the search-page URL for a ``tfs`` value and locale."""
-    params = [f"tfs={tfs}", f"hl={language or 'en'}", f"gl={country or 'US'}"]
+    params = [
+        f"tfs={tfs}",
+        f"tfu={FULL_LIST_TFU}",
+        f"hl={language or 'en'}",
+        f"gl={country or 'US'}",
+    ]
     if currency:
         params.append(f"curr={currency}")
     return f"{PAGE_URL}?{'&'.join(params)}"

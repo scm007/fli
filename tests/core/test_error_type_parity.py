@@ -61,6 +61,8 @@ from fli.mcp.server import (
     _execute_flight_search,
 )
 from fli.search.exceptions import (
+    BrowserNoAnswerError,
+    BrowserUnavailableError,
     SearchCertificateError,
     SearchClientError,
     SearchConnectionError,
@@ -121,6 +123,10 @@ _INSTANCES: dict[type, BaseException] = {
     # and MCP agree it is certificate_error/not-retryable, not the parent's
     # connection_error/retryable.
     SearchCertificateError: SearchCertificateError("bad cert"),
+    # The browser transport's two: the page asked Google nothing in time (a timeout, retryable) and
+    # no browser at the CDP address (a connection error, retryable).
+    BrowserNoAnswerError: BrowserNoAnswerError("no answer in 45 s"),
+    BrowserUnavailableError: BrowserUnavailableError("no browser at http://chrome:9222"),
 }
 
 

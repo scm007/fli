@@ -1,0 +1,308 @@
+r"""Browser transport: Google's own search page in a real Chrome, its own results answer read.
+
+Why it exists. Since 2026-08 Google serves its flight results only to a request its search page
+signs (``x-goog-batchexecute-bgr``), and the public page inlines them (``ds:1``) only for searches
+Google has already worked out. For any other search — an unusual itinerary such as Boise to
+Windhoek, measured 2026-12-21 — the page arrives with no rows and fills them a moment later from its
+own ``GetShoppingResults`` request. The HTTP transport reads only the page, so it answered "no
+flights" for routes Google lists dozens of (upstream issue #260).
+
+What it does. A real browser loads the same search URL. If the page inlines rows, they are read from
+the page's own ``ds:1`` (the same blob the HTTP transport reads). Otherwise the page's own
+``GetShoppingResults`` answer is caught as it arrives and every chunk of it is returned; the frames
+of that answer are progressive re-sends of one board, so a later frame's row replaces an earlier
+one's (``merge_frames``). Decoding is the HTTP transport's, unchanged.
+
+Where the browser comes from. Either an already-running Chrome reached over CDP (``cdp_endpoint``;
+what a server with its own browser containers uses — the browser's lifecycle and how many searches
+share it stay the caller's), or a Chromium fli launches for the call (``launch``; tests and a
+laptop). Each search gets a fresh browser context: no cookie or session is carried from one search
+to the next.
+
+Failures are never "no flights". Google refusing the page's own request (``ErrorResponse``, error
+13: it happens to a real browser too, now and then) raises :class:`SearchRejectedError` marked
+retryable; a page that asked nothing in ``timeout_s`` raises :class:`BrowserNoAnswerError`. Each is
+tried ``attempts`` times in a fresh tab first.
+
+Playwright is imported lazily: ``import fli`` works without the ``browser`` extra.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
+
+from fli.search._tfs import extract_payload
+from fli.search._wire import iter_wrb_chunks
+from fli.search.exceptions import (
+    BrowserNoAnswerError,
+    BrowserUnavailableError,
+    SearchRejectedError,
+    SearchUnsupportedError,
+)
+
+logger = logging.getLogger(__name__)
+
+#: Attach to a running Chrome at this CDP address (``http://host:9222``): browser transport on.
+ENV_CDP_ENDPOINT = "FLI_BROWSER_CDP_ENDPOINT"
+#: ``launch``: fli starts its own headless Chromium per search (``playwright install chromium``).
+ENV_BROWSER = "FLI_BROWSER"
+#: Seconds to wait for the page's own results answer.
+ENV_TIMEOUT = "FLI_BROWSER_TIMEOUT_S"
+#: How many searches one process runs in the browser at once.
+ENV_TABS = "FLI_BROWSER_TABS"
+
+#: The page's own request for its results board.
+RESULTS_RPC = "GetShoppingResults"
+INSTALL_HINT = 'install the browser extra: `pip install "flights[browser]"`'
+
+
+@dataclass(frozen=True)
+class BrowserOptions:
+    """Where the browser comes from and how patient to be with it.
+
+    Attributes:
+        cdp_endpoint: A running Chrome's CDP address. Wins over ``launch``.
+        launch: Start a Chromium for each search instead (headless unless ``headless`` is False).
+        headless: For ``launch`` only. Google shows a browser that names itself HeadlessChrome no
+            results, so a launched headless browser presents its user agent without "Headless".
+        timeout_s: How long to wait for the page's own results answer, per attempt.
+        attempts: Fresh tabs to try before raising (a refusal or no answer).
+        tabs: How many searches this process runs in the browser at once (a date sweep's or a
+            round trip's parallel pages share it).
+
+    """
+
+    cdp_endpoint: str | None = None
+    launch: bool = False
+    headless: bool = True
+    timeout_s: float = 45.0
+    attempts: int = 3
+    tabs: int = 2
+
+    @classmethod
+    def from_env(cls) -> BrowserOptions | None:
+        """Read the options from the environment; None when the browser transport is off."""
+        endpoint = os.environ.get(ENV_CDP_ENDPOINT) or None
+        launch = (os.environ.get(ENV_BROWSER) or "").strip().lower() == "launch"
+        if not endpoint and not launch:
+            return None
+        values: dict[str, Any] = {"cdp_endpoint": endpoint, "launch": launch and not endpoint}
+        if os.environ.get(ENV_TIMEOUT):
+            values["timeout_s"] = float(os.environ[ENV_TIMEOUT])
+        if os.environ.get(ENV_TABS):
+            values["tabs"] = max(1, int(os.environ[ENV_TABS]))
+        return cls(**values)
+
+
+_slots_lock = threading.Lock()
+_slots: dict[int, threading.BoundedSemaphore] = {}
+
+
+def _slot(tabs: int) -> threading.BoundedSemaphore:
+    with _slots_lock:
+        return _slots.setdefault(tabs, threading.BoundedSemaphore(tabs))
+
+
+def has_rows(payload: Any) -> bool:
+    """Whether a ``ds:1``-shaped payload carries any flight row in ``[2]`` or ``[3]``."""
+    if not isinstance(payload, list):
+        return False
+    for index in (2, 3):
+        block = payload[index] if index < len(payload) else None
+        if isinstance(block, list) and block and isinstance(block[0], list) and block[0]:
+            return True
+    return False
+
+
+def fetch_payloads(url: str, options: BrowserOptions) -> list[Any]:
+    """Load ``url`` in the browser and return its payloads, in the order they came.
+
+    One payload — the page's inline ``ds:1`` — when the page carries rows; else every chunk of the
+    page's own ``GetShoppingResults`` answer (progressive frames of one board: see
+    ``merge_frames``). A chunk with no rows is a genuine empty board (Google answered and listed
+    nothing).
+
+    Raises:
+        SearchRejectedError: Google refused the page's own request on every attempt (retryable).
+        BrowserNoAnswerError: The page asked nothing in time on every attempt (retryable).
+        BrowserUnavailableError: Playwright is missing or no browser could be reached.
+
+    """
+    # Playwright's sync API refuses to run on a thread with a running asyncio loop (an MCP server's)
+    # and its objects belong to the thread that made them, so every load runs on a thread of its
+    # own.
+    with (
+        _slot(options.tabs),
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="fli-browser") as pool,
+    ):
+        return pool.submit(_load, url, options).result()
+
+
+def _load(url: str, options: BrowserOptions) -> list[Any]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:  # pragma: no cover - depends on the install
+        raise SearchUnsupportedError(
+            f"The browser transport needs Playwright: {INSTALL_HINT}."
+        ) from exc
+
+    with sync_playwright() as pw:
+        try:
+            if options.cdp_endpoint:
+                browser = pw.chromium.connect_over_cdp(
+                    _ws_url(options.cdp_endpoint), timeout=30_000
+                )
+                agent = None
+            else:
+                browser = pw.chromium.launch(headless=options.headless)
+                agent = _plain_agent(browser) if options.headless else None
+        except Exception as exc:  # noqa: BLE001 - any launch/attach failure is the same diagnosis
+            where = options.cdp_endpoint or "a launched Chromium"
+            raise BrowserUnavailableError(f"No browser at {where}: {exc}") from exc
+        try:
+            return _attempts(browser, url, options, agent)
+        finally:
+            # Over CDP this disconnects and leaves the caller's browser running; a launched one is
+            # closed.
+            try:
+                browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _ws_url(endpoint: str) -> str:
+    """Return the browser's websocket address, reached through the host and port of ``endpoint``.
+
+    Chrome advertises its websocket under the address it sees itself at (behind a proxy or in a
+    container: ``ws://chrome:9222/...`` or ``ws://localhost:9223/...``), which the caller may not be
+    able to reach. The path is Chrome's; the host and port are the ones the caller was given.
+    """
+    if not endpoint.startswith(("http://", "https://")):
+        return endpoint
+    with urllib.request.urlopen(endpoint.rstrip("/") + "/json/version", timeout=10) as response:
+        advertised = json.load(response)["webSocketDebuggerUrl"]
+    given = urllib.parse.urlparse(endpoint)
+    scheme = "wss" if given.scheme == "https" else "ws"
+    return urllib.parse.urlparse(advertised)._replace(scheme=scheme, netloc=given.netloc).geturl()
+
+
+def _plain_agent(browser: Any) -> str | None:
+    """Return the launched browser's user agent without "Headless".
+
+    Google's page shows a browser that names itself HeadlessChrome no results.
+    """
+    try:
+        page = browser.new_page()
+        try:
+            agent = page.evaluate("navigator.userAgent")
+        finally:
+            page.close()
+        return re.sub(r"HeadlessChrome", "Chrome", agent)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _attempts(browser: Any, url: str, options: BrowserOptions, agent: str | None) -> list[Any]:
+    last: Exception | None = None
+    for attempt in range(1, max(1, options.attempts) + 1):
+        context = browser.new_context(user_agent=agent) if agent else browser.new_context()
+        try:
+            return _one_load(context, url, options)
+        except (SearchRejectedError, BrowserNoAnswerError) as exc:
+            last = exc
+            logger.info(
+                "Browser attempt %d/%d for the search page failed: %s",
+                attempt,
+                options.attempts,
+                exc,
+            )
+        finally:
+            try:
+                context.close()
+            except Exception:  # noqa: BLE001
+                pass
+    assert last is not None
+    raise last
+
+
+def _one_load(context: Any, url: str, options: BrowserOptions) -> list[Any]:
+    page = context.new_page()
+    answers: list[Any] = []
+    page.on("response", lambda r: answers.append(r) if RESULTS_RPC in r.url else None)
+    page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+
+    inline = extract_payload(_content(page))
+    if has_rows(inline):
+        return [inline]
+
+    deadline = time.monotonic() + options.timeout_s
+    while not answers and time.monotonic() < deadline:
+        page.wait_for_timeout(250)
+    if not answers:
+        raise BrowserNoAnswerError(
+            f"Google's page carried no flights and asked for none in {options.timeout_s:.0f} s. "
+            "This is not an empty result; try again."
+        )
+    body = answers[0].body()
+    try:
+        return list(iter_wrb_chunks(body))
+    except SearchRejectedError as exc:
+        raise SearchRejectedError(
+            exc.code,
+            detail=exc.detail,
+            hint="Google refused its own page's request in the browser; transient, try again.",
+            retryable=True,
+        ) from exc
+
+
+def _content(page: Any, tries: int = 3) -> str:
+    """Return the page's HTML; a page still navigating (Google rewrites its URL) is read again."""
+    for attempt in range(tries):
+        try:
+            return page.content()
+        except Exception:  # noqa: BLE001 - Playwright's "page is navigating" has no type of its own
+            if attempt + 1 == tries:
+                raise
+            page.wait_for_load_state("domcontentloaded", timeout=30_000)
+            page.wait_for_timeout(500)
+    return ""
+
+
+def flight_key(flight: Any) -> tuple:
+    """One itinerary: its legs' carrier, flight number and departure."""
+    return tuple(
+        (
+            str(getattr(leg.airline, "name", leg.airline)),
+            str(leg.flight_number),
+            str(leg.departure_datetime),
+        )
+        for leg in flight.legs
+    )
+
+
+def merge_frames(frames: list[list[Any]]) -> list[Any]:
+    """Merge a results answer's frames: a later frame's itinerary replaces an earlier one.
+
+    The page's own answer re-sends its board as it fills, and a later frame can revise a price
+    (down, measured). With a single frame the list is returned unchanged, duplicates and all,
+    exactly as the HTTP transport reads it.
+    """
+    if len(frames) <= 1:
+        return list(frames[0]) if frames else []
+    merged: dict[tuple, Any] = {}
+    for frame in frames:
+        for flight in frame:
+            key = flight_key(flight)
+            merged.pop(key, None)
+            merged[key] = flight
+    return list(merged.values())

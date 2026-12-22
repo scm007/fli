@@ -24,6 +24,8 @@ from pydantic import BaseModel, ValidationError
 from fli.core.errors import ErrorClassification, classify_error
 from fli.core.parsers import ParseError
 from fli.search.exceptions import (
+    BrowserNoAnswerError,
+    BrowserUnavailableError,
     SearchCertificateError,
     SearchClientError,
     SearchConnectionError,
@@ -67,6 +69,14 @@ _EXPECTED: dict[type, tuple[type[BaseException], tuple[str, bool]]] = {
     SearchRejectedError: (SearchRejectedError(13), ("rejected_error", False)),
     SearchUnsupportedError: (SearchUnsupportedError("multi-city"), ("unsupported_error", False)),
     SearchParseError: (SearchParseError("no ds:1 payload"), ("parse_error", False)),
+    # The browser transport's: the page asked Google nothing in time (its parent's timeout,
+    # retryable) and no browser answering at the CDP address (its parent's connection_error,
+    # retryable: a browser container may be starting).
+    BrowserNoAnswerError: (BrowserNoAnswerError("no answer in 45 s"), ("timeout", True)),
+    BrowserUnavailableError: (
+        BrowserUnavailableError("no browser at http://chrome:9222"),
+        ("connection_error", True),
+    ),
 }
 
 

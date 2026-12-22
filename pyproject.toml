@@ -46,8 +46,15 @@ mcp = [
     "starlette>=0.27",
     "uvicorn>=0.34.0",
 ]
+browser = [
+    # The browser transport (fli/search/_browser.py): a real Chrome loads Google's page and fli reads the page's own
+    # results answer. Playwright only drives it; a running Chrome is reached over CDP (FLI_BROWSER_CDP_ENDPOINT), or
+    # `playwright install chromium` gives FLI_BROWSER=launch a browser of its own.
+    "playwright>=1.48",
+]
 all = [
     "flights[mcp]",
+    "flights[browser]",
 ]
 dev = [
     "mkdocs-material[imaging]>=9.5.49",
