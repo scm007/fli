@@ -76,6 +76,7 @@ class BrowserOptions:
         headless: For ``launch`` only. Google shows a browser that names itself HeadlessChrome no
             results, so a launched headless browser presents its user agent without "Headless".
         timeout_s: How long to wait for the page's own results answer, per attempt.
+        stream_timeout_s: How long that answer may take to arrive whole (it streams), per attempt.
         attempts: Fresh tabs to try before raising (a refusal or no answer).
         tabs: How many searches this process runs in the browser at once (a date sweep's or a
             round trip's parallel pages share it).
@@ -86,6 +87,7 @@ class BrowserOptions:
     launch: bool = False
     headless: bool = True
     timeout_s: float = 45.0
+    stream_timeout_s: float = 180.0
     attempts: int = 3
     tabs: int = 2
 
@@ -238,7 +240,14 @@ def _attempts(browser: Any, url: str, options: BrowserOptions, agent: str | None
 def _one_load(context: Any, url: str, options: BrowserOptions) -> list[Any]:
     page = context.new_page()
     answers: list[Any] = []
+    ended: list[Any] = []  # the results request finished (its whole stream) or failed
     page.on("response", lambda r: answers.append(r) if RESULTS_RPC in r.url else None)
+    page.on(
+        "requestfinished", lambda q: ended.append(("done", q)) if RESULTS_RPC in q.url else None
+    )
+    page.on(
+        "requestfailed", lambda q: ended.append(("failed", q)) if RESULTS_RPC in q.url else None
+    )
     page.goto(url, wait_until="domcontentloaded", timeout=60_000)
 
     inline = extract_payload(_content(page))
@@ -253,6 +262,17 @@ def _one_load(context: Any, url: str, options: BrowserOptions) -> list[Any]:
             f"Google's page carried no flights and asked for none in {options.timeout_s:.0f} s. "
             "This is not an empty result; try again."
         )
+    # The answer is a progressive stream (about 50 s for a full list, measured 2026-12-21); its body
+    # is whole only once the request has finished, so wait for that, within a bound.
+    deadline = time.monotonic() + options.stream_timeout_s
+    while not ended and time.monotonic() < deadline:
+        page.wait_for_timeout(250)
+    if not ended:
+        raise BrowserNoAnswerError(
+            f"The page's results answer was still arriving after {options.stream_timeout_s:.0f} s."
+        )
+    if ended[0][0] == "failed":
+        raise BrowserNoAnswerError("The page's results request failed in the browser.")
     try:
         body = answers[0].body()
     except Exception as exc:  # noqa: BLE001 - Playwright's "No data found for resource" has no type

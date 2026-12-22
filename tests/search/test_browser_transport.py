@@ -63,12 +63,16 @@ class FakePage:
         """Serve ``html``; answer the results request at once or after ``answer_after_ms``."""
         self.html, self.answer, self.answer_after_ms = html, answer, answer_after_ms
         self.listeners: list = []
+        self.handlers: dict = {}
+        self.finish = True  # the answer's request finishes as soon as it is answered
         self.waited_ms = 0
         self.gone_to: str | None = None
 
     def on(self, event, handler):
-        assert event == "response"
-        self.listeners.append(handler)
+        assert event in ("response", "requestfinished", "requestfailed")
+        self.handlers.setdefault(event, []).append(handler)
+        if event == "response":
+            self.listeners.append(handler)
 
     def goto(self, url, **_):
         self.gone_to = url
@@ -97,6 +101,9 @@ class FakePage:
         )
         for handler in self.listeners:
             handler(response)
+        if self.finish:
+            for handler in self.handlers.get("requestfinished", []):
+                handler(SimpleNamespace(url=response.url))
 
 
 class FakeContext:
@@ -299,8 +306,19 @@ def test_an_answer_whose_body_is_gone_is_a_retryable_no_answer():
         real_goto(url, **kw)
         for handler in page.listeners:
             handler(Answer())
+        for handler in page.handlers.get("requestfinished", []):
+            handler(Answer())
 
     page.goto = goto
     with pytest.raises(BrowserNoAnswerError) as caught:
         _browser._one_load(FakeContext(page), "https://example/search", BrowserOptions(timeout_s=1))
     assert "couldn't be read" in str(caught.value) and classify_error(caught.value).retryable
+
+
+def test_an_answer_still_streaming_past_its_bound_is_a_retryable_no_answer():
+    page = FakePage(EMPTY_PAGE, ANSWER)
+    page.finish = False
+    options = BrowserOptions(timeout_s=5, stream_timeout_s=0.3)
+    with pytest.raises(BrowserNoAnswerError) as caught:
+        _browser._one_load(FakeContext(page), "https://example/search", options)
+    assert "still arriving" in str(caught.value) and classify_error(caught.value).retryable
