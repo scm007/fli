@@ -2,7 +2,7 @@
 
 Covers:
   1. list_tools FastMCP 3.x registration and annotations
-  2. Round-trip price doubling (Google Flights returns combined RT price on outbound leg)
+  2. Round-trip price doubling (Google Flights prices the whole trip on both rows)
 """
 
 from unittest.mock import MagicMock
@@ -111,18 +111,15 @@ class TestSerializeFlightResult:
         assert result["price"] == 250.0
         assert result["currency"] == "USD"
 
-    def test_round_trip_uses_outbound_price_only(self):
-        """Round-trip price must equal outbound.price (Google already includes full RT price)."""
+    @pytest.mark.parametrize("own", [454.0, 733.0, None])
+    def test_round_trip_price_is_the_pairs_own(self, own):
+        """The return flight carries the pair's price, the outbound the cheapest pair's."""
         outbound = _make_flight(price=454.0, legs=[_make_leg("TLV", "ATH")])
-        return_flight = _make_flight(price=454.0, legs=[_make_leg("ATH", "TLV")])
+        return_flight = _make_flight(price=own, legs=[_make_leg("ATH", "TLV")])
 
         result = _serialize_flight_result((outbound, return_flight), is_round_trip=True)
 
-        # Must NOT be 454 + 454 = 908
-        assert result["price"] == 454.0, (
-            f"Expected 454.0 (outbound price only), got {result['price']}. "
-            "Google Flights already includes the full RT price on the outbound leg."
-        )
+        assert (result["price"], result["price_from"]) == (own, 454.0)
 
     def test_round_trip_price_not_doubled(self):
         """Explicit check that the price is not the sum of both legs."""
@@ -173,9 +170,9 @@ class TestSerializeFlightResult:
         assert result["price"] == 900.0
         assert len(result["legs"]) == 3
 
-    def test_two_tuple_without_round_trip_uses_outbound_price(self):
-        """A 2-element tuple with is_round_trip=False should use outbound price."""
-        outbound = _make_flight(price=350.0, legs=[_make_leg("JFK", "LAX")])
+    def test_two_tuple_without_round_trip_uses_final_price(self):
+        """A 2-element tuple with is_round_trip=False is priced on its final leg."""
+        outbound = _make_flight(price=0.0, legs=[_make_leg("JFK", "LAX")])
         return_flight = _make_flight(price=350.0, legs=[_make_leg("LAX", "JFK")])
 
         result = _serialize_flight_result((outbound, return_flight), is_round_trip=False)

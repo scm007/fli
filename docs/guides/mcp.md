@@ -106,6 +106,9 @@ Search for flights between two airports on a specific date.
 > capped at 10 for that reason. Round-trip results all from one airline? Raise `top_n`,
 > or `sort_by` differently: the default sort only ever expands the cheapest `top_n`
 > outbounds, which are often the same carrier. `top_n` is ignored for one-way searches.
+>
+> **Round-trip prices:** `price` is the whole trip's price for this outbound with this
+> return flight; `price_from` is the cheapest trip starting with the same outbound.
 
 **Example Response:**
 
