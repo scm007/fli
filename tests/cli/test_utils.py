@@ -261,7 +261,7 @@ def test_display_one_way_price():
 
 
 def test_display_round_trip_price_not_doubled():
-    """Round-trip display must use outbound price only (Google returns full RT price per leg)."""
+    """Round-trip display must not add the rows' prices (each is a whole trip's)."""
     outbound = _make_flight_result(price=317.0, flight_number="DL100")
     return_flight = _make_flight_result(price=317.0, airline=Airline.DL, flight_number="DL200")
 
@@ -286,15 +286,20 @@ def test_display_multi_city_three_legs():
     assert "Leg 3" in output
 
 
-def test_display_round_trip_price_asymmetric():
-    """When leg prices differ, total should be the outbound price, not the sum."""
-    outbound = _make_flight_result(price=400.0)
-    return_flight = _make_flight_result(price=350.0)
+def test_round_trip_price_is_the_pairs_own():
+    """The outbound's price is the cheapest pair's; each pair shows its own."""
+    outbound = _make_flight_result(price=350.0)
+    pairs = [(outbound, _make_flight_result(price=price)) for price in (350.0, 400.0)]
 
-    output = _capture_display([(outbound, return_flight)])
+    output = _capture_display(pairs)
 
-    assert "$400.00" in output
+    assert output.index("$350.00") < output.index("$400.00")
     assert "$750.00" not in output
+    written = [serialize_flight_result(pair) for pair in pairs]
+    assert [(pair["price"], pair["price_from"]) for pair in written] == [
+        (350.0, 350.0),
+        (400.0, 350.0),
+    ]
 
 
 def test_display_flight_results_shows_booking_url_footer():

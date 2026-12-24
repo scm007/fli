@@ -623,11 +623,13 @@ def _serialize_flight_result(
     segments = list(flight)
 
     if len(segments) == 2 and is_round_trip:
-        # Google Flights returns the full round-trip price on the outbound leg
+        # Google prices the whole trip on both rows: on the return flight it is this pair's own
+        # price, on the outbound that of the cheapest trip starting with it.
         outbound, return_flight = segments
         out = {
-            "price": outbound.price,
-            "currency": outbound.currency or CONFIG.default_currency,
+            "price": return_flight.price,
+            "price_from": outbound.price,
+            "currency": return_flight.currency or outbound.currency or CONFIG.default_currency,
             "legs": [
                 *[_serialize_flight_leg(leg) for leg in outbound.legs],
                 *[_serialize_flight_leg(leg) for leg in return_flight.legs],
@@ -641,9 +643,8 @@ def _serialize_flight_result(
             out["booking_url"] = booking_url
         return out
 
-    # Multi-city (3+ legs) or 2-leg non-round-trip: combined price on the
-    # final leg (matches Google Flights pricing and the CLI display logic).
-    price_segment = segments[-1] if len(segments) > 2 else segments[0]
+    # Multi-city: the combined price is on the final leg too.
+    price_segment = segments[-1]
     out = {
         "price": price_segment.price,
         "currency": price_segment.currency or CONFIG.default_currency,
