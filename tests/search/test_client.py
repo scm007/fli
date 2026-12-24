@@ -193,3 +193,60 @@ class TestConsentCookie:
         assert client_module.SOCS_COOKIE == os.environ.get(
             "FLI_SOCS_COOKIE", client_module.DEFAULT_SOCS_COOKIE
         )
+
+
+class TestProxyFromEnv:
+    """FLI_PROXY is this client's own way out: its requests go there, and only when it is set."""
+
+    @pytest.fixture
+    def servers(self, monkeypatch):
+        """Run a site and a proxy here; yield the site's URL, the proxy's address and its log."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        asked: list[tuple[str, str | None]] = []
+
+        def serve(answer: bytes, seen: list | None = None) -> HTTPServer:
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self):  # noqa: N802
+                    if seen is not None:
+                        seen.append((self.path, self.headers.get("Proxy-Authorization")))
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(answer)))
+                    self.end_headers()
+                    self.wfile.write(answer)
+
+                def log_message(self, *args):
+                    pass
+
+            server = HTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            return server
+
+        site, proxy = serve(b"the site"), serve(b"the proxy", asked)
+        yield (
+            f"http://127.0.0.1:{site.server_port}/page",
+            f"127.0.0.1:{proxy.server_port}",
+            asked,
+        )
+        for server in (site, proxy):
+            server.shutdown()
+            server.server_close()
+
+    def test_requests_leave_through_it_with_its_password(self, monkeypatch, servers):
+        url, proxy, asked = servers
+        monkeypatch.setenv("FLI_PROXY", f"http://me:p%40ss@{proxy}")
+
+        assert get_client().get(url).text == "the proxy"
+        assert asked == [(url, "Basic bWU6cEBzcw==")]  # me:p@ss
+
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_unset_or_empty_asks_the_site_itself(self, monkeypatch, servers, value):
+        url, _, asked = servers
+        if value is not None:
+            monkeypatch.setenv("FLI_PROXY", value)
+
+        assert get_client().get(url).text == "the site"
+        assert asked == []

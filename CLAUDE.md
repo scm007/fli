@@ -199,6 +199,9 @@ Consequences to keep in mind when changing search code:
   corporate proxy. A bad or missing path raises `SearchCertificateError`
   (`error_type: "certificate_error"`) naming the variable; the client does
   not retry it, since a fixed bundle either verifies or it doesn't.
+- `FLI_PROXY` (`http://user:password@host:port`, `socks5://host:port`) is the
+  HTTP client's own proxy; other programs' `HTTPS_PROXY` still counts when it is
+  unset. A browser uses the proxy it was started with, not this one.
 
 ## Key Files and Entry Points
 
