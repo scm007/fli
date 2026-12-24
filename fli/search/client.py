@@ -145,12 +145,12 @@ class Client:
     def _session(self) -> Session:
         """Return this thread's ``Session``, creating it on first use.
 
-        The CA-bundle env vars (see ``_ca_bundle_from_env``) and
-        ``SOCS_COOKIE`` are only read the first time *this thread* needs a
+        The CA-bundle env vars (see ``_ca_bundle_from_env``), ``FLI_PROXY``
+        and ``SOCS_COOKIE`` are only read the first time *this thread* needs a
         session — once created, a thread's session is cached for its
         lifetime (and the module-level singleton in ``get_client()``
         extends that across the whole process). Changing ``FLI_CA_BUNDLE``
-        (or the other two) after a session already exists has no effect on
+        (or any of the others) after a session already exists has no effect on
         it; only a new thread, or a fresh ``Client()``, picks up the
         change. The one exception is ``SOCS_COOKIE``, which
         :meth:`_reset_cookies` sets again whenever it clears a session.
@@ -162,7 +162,10 @@ class Client:
             # only pull it in on the first real request.
             from curl_cffi import requests as _requests
 
-            session = _requests.Session()
+            # FLI_PROXY is this client's own way out ("http://user:password@host:port",
+            # "socks5://host:port"), for a program whose other requests keep theirs.
+            # Unset: whatever curl finds in HTTPS_PROXY.
+            session = _requests.Session(proxy=os.environ.get("FLI_PROXY") or None)
             session.headers.update(self.DEFAULT_HEADERS)
             if SOCS_COOKIE:
                 session.cookies.set("SOCS", SOCS_COOKIE, domain=".google.com")

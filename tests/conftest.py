@@ -40,7 +40,7 @@ def pin_today(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _scrub_ca_bundle_env(monkeypatch):
-    """Clear FLI_CA_BUNDLE / CURL_CA_BUNDLE / REQUESTS_CA_BUNDLE for every test.
+    """Clear FLI_CA_BUNDLE / CURL_CA_BUNDLE / REQUESTS_CA_BUNDLE, and FLI_PROXY, for every test.
 
     ``fli.search.client._ca_bundle_from_env()`` reads these on first use of a
     thread's session and raises ``SearchCertificateError`` if a configured
@@ -59,6 +59,7 @@ def _scrub_ca_bundle_env(monkeypatch):
     monkeypatch.delenv("FLI_CA_BUNDLE", raising=False)
     monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
     monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("FLI_PROXY", raising=False)
 
 
 @pytest.fixture(autouse=True)

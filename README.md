@@ -271,6 +271,11 @@ What that means in practice:
   client does not retry it, since a fixed bundle either verifies or it doesn't.
   Read once per worker thread on its first request; changing the value
   doesn't affect a thread's already-created session.
+* **`FLI_PROXY`.** Send the client's requests through a proxy
+  (`http://user:password@host:port` or `socks5://host:port`) without setting
+  `HTTPS_PROXY` for the whole program. Read when a thread's session is created,
+  like the CA bundle. It is the HTTP transport's alone: a browser
+  (`FLI_BROWSER_CDP_ENDPOINT`) leaves by the proxy it was started with.
 
 ## CLI Usage
 
